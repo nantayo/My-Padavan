@@ -1,0 +1,88 @@
+name: Build Padavan-4.4 for R2100
+
+on:
+  workflow_dispatch:
+
+env:
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  REPO_URL: https://github.com/vb1980/padavan-4.4
+  REPO_BRANCH: main
+  TZ: Asia/Shanghai
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        device: [AP-3.2, AP-3.3, AP-3.4, AP-4.2]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@main
+
+      - name: Initialize environment
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo -E apt-get -qq update > /dev/null
+          sudo -E apt-get -qq install -y $(cat $GITHUB_WORKSPACE/padavan-deplist) > /dev/null
+          sudo timedatectl set-timezone "$TZ"
+
+      - name: Clone source code
+        run: |
+          git clone $REPO_URL -b $REPO_BRANCH --single-branch --depth=1 $GITHUB_WORKSPACE/padavan
+          mkdir -p $GITHUB_WORKSPACE/images
+          cp -rf trunk $GITHUB_WORKSPACE/padavan/
+          cp -rf R2100/${{ matrix.device }}/trunk $GITHUB_WORKSPACE/padavan/
+          echo "FILE_DATE=$(date +"%Y%m%d")" >> $GITHUB_ENV
+
+      - name: Prepare toolchain
+        run: |
+          set -eux
+          TC=$GITHUB_WORKSPACE/padavan/toolchain-mipsel
+          mkdir -p "$TC/toolchain-4.4.x"
+          curl -fL --retry 3 --retry-delay 5 -o /tmp/tc.tar.xz https://github.com/hanwckf/padavan-toolchain/releases/download/linux-4.4-v1.0/mipsel-linux-uclibc.tar.xz
+          tar -xf /tmp/tc.tar.xz -C "$TC/toolchain-4.4.x"
+          if [ ! -x "$TC/toolchain-4.4.x/bin/mipsel-linux-uclibc-gcc" ]; then
+            ROOT=$(dirname "$(find "$TC/toolchain-4.4.x" -name mipsel-linux-uclibc-gcc | head -n1)")
+            TMP=$(mktemp -d)
+            mv "$ROOT"/* "$TMP"/
+            rm -rf "$TC/toolchain-4.4.x"
+            mv "$TMP" "$TC/toolchain-4.4.x"
+          fi
+          "$TC/toolchain-4.4.x/bin/mipsel-linux-uclibc-gcc" --version | head -1
+          SYSROOT="$TC/toolchain-4.4.x/mipsel-linux-uclibc/sysroot"
+          printf 'void __stack_chk_fail(void){while(1);}\nunsigned long __stack_chk_guard=0;\n' > /tmp/ssp_stub.c
+          "$TC/toolchain-4.4.x/bin/mipsel-linux-uclibc-gcc" -c -o /tmp/ssp_stub.o /tmp/ssp_stub.c
+          "$TC/toolchain-4.4.x/bin/mipsel-linux-uclibc-ar" rcs "$SYSROOT/lib/libssp_nonshared.a" /tmp/ssp_stub.o
+          "$TC/toolchain-4.4.x/bin/mipsel-linux-uclibc-ar" rcs "$SYSROOT/lib/libssp.a" /tmp/ssp_stub.o
+
+      - name: Adjust source code for ${{ matrix.device }}
+        run: |
+          SLIM="coremark poptop infosvr inadyn miniupnpd igmpproxy udpxy lanauth pppd pppoe xl2tpd lldt optware 802.1x wpa_supplicant"
+          MK=$GITHUB_WORKSPACE/padavan/trunk/user/Makefile
+          for c in $SLIM; do
+            sed -i -E "/^[[:space:]]*dir_y[[:space:]]*\+=[[:space:]]*${c}[[:space:]]*$/d" "$MK"
+          done
+          sed -i "/MSD_LITE),y)/,/^endif$/d" "$MK"
+          rm -rf $GITHUB_WORKSPACE/padavan/trunk/user/$(echo "$SLIM" | tr ' ' ',')
+
+      - name: Compile ${{ matrix.device }} firmware
+        working-directory: ./padavan
+        run: |
+          make R2100
+          mv trunk/images/*.trx ${{ matrix.device }}.trx
+
+      - name: Upload ${{ matrix.device }} firmware to release
+        run: |
+          tag="Padavan-4.4-R2100_${{ env.FILE_DATE }}"
+          gh release create $tag --repo nantayo/My-Padavan --title "$tag" --notes "" 2> /dev/null || true
+          gh release upload $tag padavan/*.trx --repo nantayo/My-Padavan --clobber
+
+  cleanup:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Delete old releases
+        run: |
+          gh release list --repo nantayo/My-Padavan --limit 100 --json tagName --jq '.[] | .tagName | select(test("R2100"))' | tail -n +2 | while read -r tag; do gh release delete "$tag" --repo nantayo/My-Padavan --cleanup-tag --yes; done
